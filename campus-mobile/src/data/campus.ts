@@ -93,7 +93,9 @@ export type ClassroomAssignment = {
 /**
  * Compiti demo "da Classroom". In produzione arrivano dalla Classroom API
  * dopo il login Google della scuola; qui sono dati locali dichiarati demo.
- * I punti si accreditano alla consegna, non c'entrano i voti.
+ * I punti NON si accreditano alla consegna: restano "in verifica" finché
+ * il prof non conferma la consegna (così un foglio bianco non paga subito).
+ * In demo la conferma del prof è simulata dopo pochi secondi.
  */
 export const CLASSROOM_ASSIGNMENTS: ClassroomAssignment[] = [
   { id: 1, subject: "Informatica", materia: "informatica", title: "Progetto: app con interfaccia grafica", due: "Scade venerdì", points: 80 },
@@ -102,6 +104,97 @@ export const CLASSROOM_ASSIGNMENTS: ClassroomAssignment[] = [
   { id: 4, subject: "Matematica", materia: "matematica", title: "Esercizi sulle derivate, pag. 212", due: "Scade domani", points: 40 },
   { id: 5, subject: "Italiano", materia: "italiano", title: "Tema: la tecnologia a scuola", due: "Scade lunedì", points: 30 },
 ];
+
+/** Attesa demo prima della conferma simulata del prof (8 secondi). */
+export const CLASSROOM_CONFIRM_DELAY_MS = 8_000;
+
+/**
+ * Stato di una consegna Classroom.
+ * - pending: consegnata, "in verifica", punti in attesa (non spendibili);
+ *   confirmAt è il timestamp (ms) in cui scatta la conferma del prof.
+ * - confirmed: il prof ha confermato, punti accreditati sul saldo.
+ */
+export type ClassroomDelivery = {
+  status: "pending" | "confirmed";
+  confirmAt: number;
+};
+
+export type ClassroomState = {
+  connected: boolean;
+  deliveries: Record<number, ClassroomDelivery>;
+};
+
+export const CLASSROOM_EMPTY: ClassroomState = { connected: false, deliveries: {} };
+
+/**
+ * Normalizza lo stato salvato. Migra il vecchio formato
+ * { connected, deliveredIds: number[] } (punti già accreditati subito)
+ * segnando quelle consegne come già confermate, senza ri-accreditarle.
+ */
+export function normalizeClassroomState(raw: unknown): ClassroomState {
+  if (!raw || typeof raw !== "object") return CLASSROOM_EMPTY;
+  const saved = raw as {
+    connected?: unknown;
+    deliveries?: Record<string, ClassroomDelivery>;
+    deliveredIds?: unknown;
+  };
+  const deliveries: Record<number, ClassroomDelivery> = {};
+  if (saved.deliveries && typeof saved.deliveries === "object") {
+    for (const [key, value] of Object.entries(saved.deliveries)) {
+      const id = Number(key);
+      if (!Number.isFinite(id) || !value) continue;
+      if (value.status === "pending" || value.status === "confirmed") {
+        deliveries[id] = {
+          status: value.status,
+          confirmAt: typeof value.confirmAt === "number" ? value.confirmAt : 0,
+        };
+      }
+    }
+  } else if (Array.isArray(saved.deliveredIds)) {
+    for (const id of saved.deliveredIds) {
+      if (typeof id === "number") deliveries[id] = { status: "confirmed", confirmAt: 0 };
+    }
+  }
+  return { connected: saved.connected === true, deliveries };
+}
+
+/**
+ * Conferma le consegne in verifica la cui attesa è scaduta.
+ * Idempotente: se nessuna è scaduta restituisce lo stesso stato e
+ * nessuna conferma, così riavvii multipli non accreditano due volte.
+ */
+export function confirmDueDeliveries(
+  state: ClassroomState,
+  now: number,
+): { state: ClassroomState; confirmed: ClassroomAssignment[] } {
+  const confirmed = CLASSROOM_ASSIGNMENTS.filter((a) => {
+    const delivery = state.deliveries[a.id];
+    return delivery?.status === "pending" && delivery.confirmAt <= now;
+  });
+  if (confirmed.length === 0) return { state, confirmed };
+  const deliveries = { ...state.deliveries };
+  for (const assignment of confirmed) {
+    deliveries[assignment.id] = {
+      status: "confirmed",
+      confirmAt: state.deliveries[assignment.id].confirmAt,
+    };
+  }
+  return { state: { ...state, deliveries }, confirmed };
+}
+
+/** Punti Classroom già confermati dal prof: sono quelli spendibili. */
+export function confirmedClassroomPoints(state: ClassroomState) {
+  return CLASSROOM_ASSIGNMENTS.filter(
+    (a) => state.deliveries[a.id]?.status === "confirmed",
+  ).reduce((sum, a) => sum + a.points, 0);
+}
+
+/** Punti Classroom in attesa di conferma: mostrati a parte, non spendibili. */
+export function pendingClassroomPoints(state: ClassroomState) {
+  return CLASSROOM_ASSIGNMENTS.filter(
+    (a) => state.deliveries[a.id]?.status === "pending",
+  ).reduce((sum, a) => sum + a.points, 0);
+}
 
 /** Costo di un giro di ruota in punti (alternativa: pubblicità simulata). */
 export const WHEEL_COST = 50;
@@ -202,3 +295,15 @@ export function italianDate(now = new Date()) {
     month: "long",
   }).format(now);
 }
+
+/** Movimento punti registrato in locale (storico semplice, ultimi 30). */
+export type PointsEntry = {
+  id: string;
+  label: string;
+  delta: number;
+  at: number;
+  /** Consegna Classroom in verifica: punti in attesa, non ancora sul saldo. */
+  pending?: boolean;
+  /** Compito Classroom collegato, per aggiornare la voce alla conferma. */
+  assignmentId?: number;
+};
