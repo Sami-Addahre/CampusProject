@@ -1,5 +1,6 @@
 import { ReactNode, useEffect, useId } from "react";
-import { StyleSheet, Text, View } from "react-native";
+import { Ionicons } from "@expo/vector-icons";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 import Animated, {
   useAnimatedStyle,
@@ -61,6 +62,38 @@ export function PrimaryFill() {
   return <GradientFill colors={colors.primaryGradient} />;
 }
 
+
+/** Stato vuoto essenziale: una riga, eventuale azione. */
+export function EmptyState({
+  title,
+  actionLabel,
+  onAction,
+}: {
+  icon?: keyof typeof Ionicons.glyphMap;
+  title: string;
+  text?: string;
+  actionLabel?: string;
+  onAction?: () => void;
+}) {
+  const { colors } = useTheme();
+  return (
+    <View style={styles.emptyWrap} accessibilityLabel={title}>
+      <Text style={[styles.emptyTitle, { color: colors.secondary }]}>{title}</Text>
+      {actionLabel && onAction ? (
+        <Pressable
+          onPress={onAction}
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel={actionLabel}
+          style={({ pressed }) => [styles.emptyAction, pressed && styles.emptyPressed]}
+        >
+          <Text style={[styles.emptyActionText, { color: colors.text }]}>{actionLabel}</Text>
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
 /** Progress that springs to its value; scaleX so it never triggers layout. */
 export function ProgressBar({ value, color }: { value: number; color: string }) {
   const { colors } = useTheme();
@@ -90,6 +123,13 @@ const styles = StyleSheet.create({
   sectionTitle: { fontFamily: "Inter_600SemiBold", fontSize: 15, lineHeight: 20, letterSpacing: -0.2 },
   chip: { minHeight: 28, justifyContent: "center", paddingHorizontal: 12, paddingVertical: 4 },
   chipText: { fontFamily: "Inter_600SemiBold", fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] },
+  emptyWrap: { alignItems: "center", paddingHorizontal: 20, paddingVertical: 18, gap: 2 },
+  emptyIcon: { width: 48, height: 48, borderRadius: 16, borderWidth: StyleSheet.hairlineWidth, alignItems: "center", justifyContent: "center", marginBottom: 6 },
+  emptyTitle: { fontFamily: "Inter_600SemiBold", fontSize: 15, lineHeight: 20, textAlign: "center" },
+  emptyText: { fontFamily: "Inter_400Regular", fontSize: 13, lineHeight: 19, textAlign: "center" },
+  emptyAction: { minHeight: 44, justifyContent: "center", paddingHorizontal: 12 },
+  emptyActionText: { fontFamily: "Inter_600SemiBold", fontSize: 14 },
+  emptyPressed: { opacity: 0.68 },
   track: { height: 3, borderRadius: 2, overflow: "hidden" },
   fill: {
     height: "100%",

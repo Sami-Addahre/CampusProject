@@ -11,8 +11,8 @@ import Animated, {
 
 import { GlassSurface, hasNativeGlass } from "../components/Glass";
 import { RiseIn, SPRING } from "../components/motion";
-import { GlassChip, ProgressBar, SectionTitle } from "../components/ui";
-import { REWARDS } from "../data/campus";
+import { EmptyState, GlassChip, ProgressBar, SectionTitle } from "../components/ui";
+import { POINTS_PER_TASK, PointsEntry, REWARDS, WHEEL_COST } from "../data/campus";
 import { PaletteName, paletteSwatches, ThemeName } from "../constants/theme";
 import { useTheme } from "../theme/ThemeContext";
 
@@ -23,9 +23,19 @@ export type Settings = {
 
 type Props = {
   points: number;
+  pendingPoints: number;
   settings: Settings;
   onChangeSettings: (next: Settings) => void;
+  ledger: PointsEntry[];
+  onOpenOnboarding: () => void;
 };
+
+const ECONOMY: { label: string; value: string }[] = [
+  { label: "Consegna Classroom → in verifica", value: "+30…80 pt" },
+  { label: "Confermato dal prof → spendibili", value: "accredito" },
+  { label: "Compito personale, subito", value: `+${POINTS_PER_TASK} pt` },
+  { label: "Giro ruota (o pubblicità gratis)", value: `-${WHEEL_COST} pt` },
+];
 
 
 type SegmentOption<T extends string> = {
@@ -117,7 +127,7 @@ function Segmented<T extends string>({
   );
 }
 
-export function ProfiloScreen({ points, settings, onChangeSettings }: Props) {
+export function ProfiloScreen({ points, pendingPoints, settings, onChangeSettings, ledger, onOpenOnboarding }: Props) {
   const { themeName, paletteName, colors, setThemeName, setPaletteName } = useTheme();
   const level = Math.floor(points / 300) + 1;
   const levelProgress = (points % 300) / 300;
@@ -148,6 +158,9 @@ export function ProfiloScreen({ points, settings, onChangeSettings }: Props) {
         <ProgressBar value={levelProgress} color={colors.green} />
         <Text style={[styles.hint, { color: colors.secondary }]}>
           {300 - (points % 300)} punti al livello {level + 1}
+          {pendingPoints > 0
+            ? ` · +${pendingPoints} pt in attesa di conferma del prof`
+            : ""}
         </Text>
       </GlassSurface>
       </RiseIn>
@@ -247,6 +260,56 @@ export function ProfiloScreen({ points, settings, onChangeSettings }: Props) {
       </RiseIn>
 
       <RiseIn index={3}>
+      <SectionTitle>Punti</SectionTitle>
+      <GlassSurface radius={24} style={styles.card}>
+        {ECONOMY.map((row, i) => (
+          <View key={row.label}>
+            {i > 0 && <View style={[styles.divider, { backgroundColor: colors.glassBorder }]} />}
+            <View style={styles.settingRow}>
+              <Text style={[styles.settingTitle, styles.flex, { color: colors.text }]}>{row.label}</Text>
+              <Text style={[styles.economyValue, { color: colors.text }]}>{row.value}</Text>
+            </View>
+          </View>
+        ))}
+      </GlassSurface>
+
+      <SectionTitle>Ultimi movimenti</SectionTitle>
+      <GlassSurface radius={24} style={styles.card}>
+        {ledger.length === 0 ? (
+          <EmptyState
+            icon="receipt-outline"
+            title="Nessun movimento."
+          />
+        ) : (
+          ledger.slice(0, 5).map((entry, i) => (
+            <View key={entry.id}>
+              {i > 0 && <View style={[styles.divider, { backgroundColor: colors.glassBorder }]} />}
+              <View style={styles.ledgerRow}>
+                <View style={styles.flex}>
+                  <Text style={[styles.settingTitle, { color: colors.text }]}>{entry.label}</Text>
+                </View>
+                <Text style={[styles.economyValue, { color: entry.pending || entry.delta < 0 ? colors.secondary : colors.green }]}>
+                  {entry.delta >= 0 ? "+" : ""}{entry.delta} pt{entry.pending ? " in attesa" : ""}
+                </Text>
+              </View>
+            </View>
+          ))
+        )}
+      </GlassSurface>
+
+      <Pressable
+        onPress={onOpenOnboarding}
+        accessibilityRole="button"
+        accessibilityLabel="Rivedi come funziona Campus"
+        style={({ pressed }) => [styles.howItWorks, pressed && styles.pressed]}
+      >
+        <Ionicons name="help-circle-outline" size={19} color={colors.text} />
+        <Text style={[styles.settingTitle, styles.flex, { color: colors.text }]}>Come funziona</Text>
+        <Ionicons name="chevron-forward" size={17} color={colors.secondary} />
+      </Pressable>
+      </RiseIn>
+
+      <RiseIn index={4}>
       <SectionTitle>Notifiche</SectionTitle>
       <GlassSurface radius={24} style={styles.card}>
         <View style={styles.settingRow}>
@@ -312,8 +375,11 @@ const styles = StyleSheet.create({
   segmentThumb: { position: "absolute", top: 0, bottom: 0, left: 0 },
   segmentThumbGlass: { flex: 1, shadowOpacity: 0, elevation: 0 },
   segmentPress: { flex: 1 },
-  segmentBtn: { minHeight: 40, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingHorizontal: 12 },
+  segmentBtn: { minHeight: 44, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingHorizontal: 12 },
   segmentText: { fontFamily: "Inter_600SemiBold", fontSize: 13, lineHeight: 16 },
+  economyValue: { fontFamily: "Inter_600SemiBold", fontSize: 14, lineHeight: 18, fontVariant: ["tabular-nums"] },
+  ledgerRow: { minHeight: 60, flexDirection: "row", alignItems: "center", gap: 16, paddingVertical: 10 },
+  howItWorks: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 4, marginTop: 8 },
   swatchRow: { flexDirection: "row", gap: 2 },
   swatch: { width: 7, height: 7, borderRadius: 4, borderWidth: StyleSheet.hairlineWidth },
 });

@@ -25,7 +25,7 @@ import Svg, {
 
 import { GlassSurface } from "../components/Glass";
 import { PressScale, RiseIn } from "../components/motion";
-import { PrimaryFill, SectionTitle } from "../components/ui";
+import { EmptyState, PrimaryFill, SectionTitle } from "../components/ui";
 import {
   AuctionState,
   REWARDS,
@@ -41,7 +41,7 @@ type Props = {
   points: number;
   auction: AuctionState;
   /** Accredita (positivo) o scala (negativo) punti dal saldo unico. */
-  onAdjustPoints: (delta: number) => void;
+  onAdjustPoints: (delta: number, label?: string) => void;
   /** Registra la tua offerta; i punti vengono riservati/scalati dal saldo. */
   onPlaceBid: (prizeId: number, amount: number) => void;
 };
@@ -170,7 +170,7 @@ export function PremiScreen({ points, auction, onAdjustPoints, onPlaceBid }: Pro
       void AsyncStorage.setItem(HISTORY_KEY, JSON.stringify(next));
       return next;
     });
-    if (segment.value > 0) onAdjustPoints(segment.value);
+    if (segment.value > 0) onAdjustPoints(segment.value, segment.value >= 500 ? "Jackpot ruota" : "Vincita ruota");
   };
 
   const spin = () => {
@@ -202,7 +202,7 @@ export function PremiScreen({ points, auction, onAdjustPoints, onPlaceBid }: Pro
 
   const spinWithPoints = () => {
     if (spinning || points < WHEEL_COST) return;
-    onAdjustPoints(-WHEEL_COST);
+    onAdjustPoints(-WHEEL_COST, "Giro ruota");
     spin();
   };
 
@@ -548,10 +548,10 @@ export function PremiScreen({ points, auction, onAdjustPoints, onPlaceBid }: Pro
             </PressScale>
           </View>
           {points < WHEEL_COST && (
-            <Text style={[styles.hint, { color: colors.secondary }]}>
-              Punti insufficienti per il giro a punti: consegna un compito su
-              Classroom o guarda la pubblicità.
-            </Text>
+            <EmptyState
+              icon="star-outline"
+              title={`Servono ${WHEEL_COST} pt — o gira gratis con la pubblicità.`}
+            />
           )}
         </View>
       </RiseIn>
@@ -616,6 +616,12 @@ export function PremiScreen({ points, auction, onAdjustPoints, onPlaceBid }: Pro
                   </Text>
                 </View>
 
+                {bids.length === 0 && (
+                  <EmptyState
+                    icon="hammer-outline"
+                    title="Nessuna offerta."
+                  />
+                )}
                 {bids.length > 0 && (
                   <View style={styles.bidList}>
                     {bids.slice(0, 4).map((bid, i) => (

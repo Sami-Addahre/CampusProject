@@ -6,9 +6,10 @@ import Animated, { FadeIn, FadeOut, LinearTransition, ZoomIn } from "react-nativ
 
 import { GlassSurface } from "../components/Glass";
 import { RiseIn } from "../components/motion";
-import { PrimaryFill, SectionTitle } from "../components/ui";
+import { EmptyState, PrimaryFill, SectionTitle } from "../components/ui";
 import {
   CLASSROOM_ASSIGNMENTS,
+  ClassroomDelivery,
   Lesson,
   POINTS_PER_TASK,
   Task,
@@ -22,8 +23,9 @@ import { useTheme } from "../theme/ThemeContext";
 type Props = {
   tasks: Task[];
   points: number;
+  pendingPoints: number;
   classroomConnected: boolean;
-  deliveredIds: number[];
+  deliveries: Record<number, ClassroomDelivery>;
   onConnectClassroom: () => void;
   onDeliver: (id: number) => void;
   onToggleTask: (id: number) => void;
@@ -38,7 +40,7 @@ function lessonState(lesson: Lesson, nowMins: number) {
   return "future" as const;
 }
 
-export function OggiScreen({ tasks, points, classroomConnected, deliveredIds, onConnectClassroom, onDeliver, onToggleTask, onAddTask, onDeleteTask, onOpenOrario }: Props) {
+export function OggiScreen({ tasks, points, pendingPoints, classroomConnected, deliveries, onConnectClassroom, onDeliver, onToggleTask, onAddTask, onDeleteTask, onOpenOrario }: Props) {
   const { colors } = useTheme();
   const { width } = useWindowDimensions();
   const isWide = width >= 800;
@@ -216,7 +218,12 @@ export function OggiScreen({ tasks, points, classroomConnected, deliveredIds, on
               </View>
             )}
             {tasks.length === 0 && (
-              <Text style={[styles.empty, { color: colors.secondary }]}>Nessun compito. Giornata libera.</Text>
+              <EmptyState
+                icon="checkmark-done-outline"
+                title="Nessun compito."
+                actionLabel="Aggiungi"
+                onAction={() => setAdding(true)}
+              />
             )}
             {tasks.map((task, taskIndex) => (
               <Animated.View
@@ -229,7 +236,7 @@ export function OggiScreen({ tasks, points, classroomConnected, deliveredIds, on
                 {taskIndex > 0 && <View style={[styles.rowSeparator, styles.taskSeparator, { backgroundColor: colors.glassBorder }]} />}
                 <Pressable
                   onPress={() => onToggleTask(task.id)}
-                  hitSlop={8}
+                  hitSlop={10}
                   accessibilityRole="checkbox"
                   accessibilityState={{ checked: task.done }}
                   accessibilityLabel={task.done ? `Segna ${task.description} da fare` : `Completa ${task.description} e guadagna ${POINTS_PER_TASK} punti`}
@@ -285,7 +292,7 @@ export function OggiScreen({ tasks, points, classroomConnected, deliveredIds, on
               </Text>
             </View>
             <Text style={[styles.classroomText, { color: colors.secondary }]}>
-              Ogni compito consegnato ti accredita punti sul saldo. Demo —
+              Consegni, il prof conferma e i punti arrivano sul saldo. Demo —
               il collegamento vero richiede il login Google della scuola.
             </Text>
             <Pressable onPress={onConnectClassroom} accessibilityRole="button" accessibilityLabel="Collega Classroom in modalità demo" style={({ pressed }) => pressed && styles.pressed}>
@@ -299,32 +306,41 @@ export function OggiScreen({ tasks, points, classroomConnected, deliveredIds, on
         ) : (
           <>
             <Text style={[styles.classroomText, styles.classroomNote, { color: colors.secondary }]}>
-              Collegato in modalità demo — il collegamento vero richiede il
-              login Google della scuola. Consegna per guadagnare punti.
+              Demo collegata. Consegni → in verifica → il prof conferma e
+              accredita i punti (in demo, dopo pochi secondi).
             </Text>
             {CLASSROOM_ASSIGNMENTS.map((assignment, assignmentIndex) => {
-              const delivered = deliveredIds.includes(assignment.id);
+              const delivery = deliveries[assignment.id];
+              const inVerifica = delivery?.status === "pending";
+              const confermato = delivery?.status === "confirmed";
               return (
                 <View key={assignment.id} style={styles.assignmentRow}>
                   {assignmentIndex > 0 && <View style={[styles.rowSeparator, styles.assignmentSeparator, { backgroundColor: colors.glassBorder }]} />}
                   <View style={styles.flex}>
-                    <Text style={[styles.rowTitle, { color: colors.text }, delivered && styles.done]}>
+                    <Text style={[styles.rowTitle, { color: colors.text }, confermato && styles.done]}>
                       {assignment.subject} · +{assignment.points} pt
                     </Text>
-                    <Text style={[styles.rowSub, { color: colors.secondary }, delivered && styles.done]}>
-                      {assignment.title} · {assignment.due}
+                    <Text style={[styles.rowSub, { color: colors.secondary }, confermato && styles.done]}>
+                      {inVerifica
+                        ? `${assignment.title} · +${assignment.points} pt in attesa`
+                        : `${assignment.title} · ${assignment.due}`}
                     </Text>
                   </View>
-                  {delivered ? (
+                  {confermato ? (
                     <View style={styles.deliveredChip}>
                       <Ionicons name="checkmark-circle" size={16} color={colors.green} />
-                      <Text style={[styles.deliveredText, { color: colors.green }]}>Consegnato</Text>
+                      <Text style={[styles.deliveredText, { color: colors.green }]}>Confermato</Text>
+                    </View>
+                  ) : inVerifica ? (
+                    <View style={styles.deliveredChip}>
+                      <Ionicons name="hourglass-outline" size={15} color={colors.secondary} />
+                      <Text style={[styles.deliveredText, { color: colors.secondary }]}>In verifica</Text>
                     </View>
                   ) : (
                     <Pressable
                       onPress={() => onDeliver(assignment.id)}
                       accessibilityRole="button"
-                      accessibilityLabel={`Consegna ${assignment.title} e guadagna ${assignment.points} punti`}
+                      accessibilityLabel={`Consegna ${assignment.title}: ${assignment.points} punti in attesa di conferma del prof`}
                       style={({ pressed }) => pressed && styles.pressed}
                     >
                       <View style={styles.deliverBtn}>
@@ -336,6 +352,14 @@ export function OggiScreen({ tasks, points, classroomConnected, deliveredIds, on
                 </View>
               );
             })}
+            {CLASSROOM_ASSIGNMENTS.every(
+              (a) => deliveries[a.id]?.status === "confirmed",
+            ) && (
+              <EmptyState
+                icon="trophy-outline"
+                title="Tutti confermati. Punti accreditati."
+              />
+            )}
           </>
         )}
       </GlassSurface>
@@ -345,7 +369,7 @@ export function OggiScreen({ tasks, points, classroomConnected, deliveredIds, on
       <View style={styles.stats}>
         <View style={styles.stat}>
           <Text style={[styles.statLabel, { color: colors.secondary }]}>Consegnati</Text>
-          <Text style={[styles.statNumber, { color: colors.text }]}>{deliveredIds.length}</Text>
+          <Text style={[styles.statNumber, { color: colors.text }]}>{Object.keys(deliveries).length}</Text>
         </View>
         <View style={[styles.divider, { backgroundColor: colors.glassBorder }]} />
         <View style={styles.stat}>
@@ -356,6 +380,11 @@ export function OggiScreen({ tasks, points, classroomConnected, deliveredIds, on
         <View style={styles.stat}>
           <Text style={[styles.statLabel, { color: colors.secondary }]}>Punti</Text>
           <Text style={[styles.statNumber, { color: colors.text }]}>{points}</Text>
+          {pendingPoints > 0 && (
+            <Text style={[styles.statPending, { color: colors.secondary }]}>
+              +{pendingPoints} in attesa
+            </Text>
+          )}
         </View>
       </View>
 
@@ -394,7 +423,7 @@ const styles = StyleSheet.create({
   wideCol: { flex: 1, minWidth: 0 },
   link: { fontFamily: "Inter_600SemiBold", fontSize: 13, lineHeight: 16 },
   pressed: { opacity: 0.68 },
-  addBtn: { flexDirection: "row", alignItems: "center", gap: 4, minHeight: 32 },
+  addBtn: { flexDirection: "row", alignItems: "center", gap: 4, minHeight: 44, paddingHorizontal: 6 },
   listCard: { padding: 8, marginBottom: 8 },
   rowSeparator: { position: "absolute", top: 0, right: 12, height: StyleSheet.hairlineWidth, opacity: 0.72 },
   scheduleSeparator: { left: 52 },
@@ -417,13 +446,14 @@ const styles = StyleSheet.create({
   checkbox: { width: 26, height: 26, borderRadius: 13, borderWidth: 1.5, alignItems: "center", justifyContent: "center" },
   done: { textDecorationLine: "line-through", opacity: 0.6 },
   due: { fontFamily: "Inter_500Medium", fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] },
-  iconButton: { width: 32, height: 32, alignItems: "center", justifyContent: "center" },
+  iconButton: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
   heroState: { fontFamily: "Inter_600SemiBold", fontSize: 12.5 },
   pointsHint: { fontFamily: "Inter_400Regular", fontSize: 12, lineHeight: 16, paddingHorizontal: 12, paddingTop: 8, paddingBottom: 12 },
   stats: { flexDirection: "row", alignItems: "center", paddingVertical: 24, marginTop: 24, marginBottom: 8 },
   stat: { flex: 1, alignItems: "center" },
   statLabel: { fontFamily: "Inter_600SemiBold", fontSize: 10, lineHeight: 14, letterSpacing: 1.1, textTransform: "uppercase", marginBottom: 4 },
   statNumber: { fontFamily: "Inter_600SemiBold", fontSize: 28, lineHeight: 32, letterSpacing: -0.5, fontVariant: ["tabular-nums"] },
+  statPending: { fontFamily: "Inter_500Medium", fontSize: 12, lineHeight: 16, marginTop: 2, fontVariant: ["tabular-nums"] },
   divider: { width: StyleSheet.hairlineWidth, height: 40, opacity: 0.72 },
   assembly: { flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 4, paddingVertical: 20 },
   assemblyIcon: { width: 38, height: 38, borderRadius: 19, borderWidth: 1, alignItems: "center", justifyContent: "center" },
@@ -436,7 +466,7 @@ const styles = StyleSheet.create({
   connectBtn: { minHeight: 52, borderRadius: 16, overflow: "hidden", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8 },
   connectText: { fontFamily: "Inter_600SemiBold", fontSize: 14 },
   assignmentRow: { position: "relative", minHeight: 64, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 12, paddingVertical: 8 },
-  deliverBtn: { minHeight: 40, borderRadius: 14, overflow: "hidden", alignItems: "center", justifyContent: "center", paddingHorizontal: 16 },
+  deliverBtn: { minHeight: 44, borderRadius: 14, overflow: "hidden", alignItems: "center", justifyContent: "center", paddingHorizontal: 16 },
   deliverText: { fontFamily: "Inter_600SemiBold", fontSize: 13 },
   deliveredChip: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 40 },
   deliveredText: { fontFamily: "Inter_600SemiBold", fontSize: 12, lineHeight: 16 },
