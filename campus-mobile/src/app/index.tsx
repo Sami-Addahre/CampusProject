@@ -1,7 +1,8 @@
 import { Ionicons } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AppState,
   Pressable,
   StatusBar,
   StyleSheet,
@@ -23,6 +24,7 @@ import Animated, {
 import { Backdrop } from "../components/Backdrop";
 import { PopOnChange, SPRING } from "../components/motion";
 import { GlassGroup, GlassSurface } from "../components/Glass";
+import { Onboarding } from "../components/Onboarding";
 import {
   AUCTION_CAPS,
   AUCTION_SEED,
@@ -30,9 +32,17 @@ import {
   BASE_POINTS,
   CLASSMATES,
   CLASSROOM_ASSIGNMENTS,
+  CLASSROOM_CONFIRM_DELAY_MS,
+  CLASSROOM_EMPTY,
+  ClassroomState,
   POINTS_PER_TASK,
+  PointsEntry,
   SEED_TASKS,
   Task,
+  confirmDueDeliveries,
+  confirmedClassroomPoints,
+  normalizeClassroomState,
+  pendingClassroomPoints,
 } from "../data/campus";
 import { OggiScreen } from "../screens/Oggi";
 import { OrarioScreen } from "../screens/Orario";
@@ -55,9 +65,9 @@ const KEYS = {
   classroom: "campus-classroom-v2",
   wallet: "campus-wallet-v2",
   auction: "campus-auction-v2",
+  ledger: "campus-ledger-v1",
+  onboarding: "campus-onboarding-v1",
 };
-
-type ClassroomState = { connected: boolean; deliveredIds: number[] };
 
 async function loadJSON<T>(key: string, fallback: T): Promise<T> {
   try {
@@ -81,7 +91,14 @@ export default function HomeScreen() {
     return "oggi";
   });
   const [tasks, setTasks] = useState<Task[]>(SEED_TASKS);
-  const [classroom, setClassroom] = useState<ClassroomState>({ connected: false, deliveredIds: [] });
+  const [classroom, setClassroom] = useState<ClassroomState>(CLASSROOM_EMPTY);
+  // Specchio sincrono dello stato Classroom: la conferma del prof lo aggiorna
+  // subito, così timer/riavvii ripetuti non accreditano mai due volte.
+  const classroomRef = useRef(classroom);
+  const applyClassroom = useCallback((next: ClassroomState) => {
+    classroomRef.current = next;
+    setClassroom(next);
+  }, []);
   // Saldo unico: base + consegne - spese ruota/asta + vincite.
   // walletDelta accumula spese e vincite (ruota, riserve asta, rimborsi).
   const [walletDelta, setWalletDelta] = useState(0);
@@ -95,6 +112,8 @@ export default function HomeScreen() {
     deadlineAlerts: true,
     morningSummary: false,
   });
+  const [ledger, setLedger] = useState<PointsEntry[]>([]);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [hydrated, setHydrated] = useState(false);
   const fade = useSharedValue(1);
   const shiftX = useSharedValue(0);
@@ -108,23 +127,56 @@ export default function HomeScreen() {
     let alive = true;
     Promise.all([
       loadJSON(KEYS.tasks, SEED_TASKS),
-      loadJSON<ClassroomState>(KEYS.classroom, { connected: false, deliveredIds: [] }),
+      loadJSON<unknown>(KEYS.classroom, CLASSROOM_EMPTY),
       loadJSON(KEYS.wallet, 0),
       loadJSON<AuctionState>(KEYS.auction, AUCTION_SEED),
       loadJSON(KEYS.settings, { deadlineAlerts: true, morningSummary: false }),
-    ]).then(([savedTasks, savedClassroom, savedWallet, savedAuction, savedSettings]) => {
+      loadJSON<PointsEntry[]>(KEYS.ledger, []),
+      loadJSON(KEYS.onboarding, false),
+    ]).then(([savedTasks, savedClassroom, savedWallet, savedAuction, savedSettings, savedLedger, onboardingDone]) => {
       if (!alive) return;
       setTasks(savedTasks);
-      setClassroom(savedClassroom);
+      // Migra il vecchio formato (deliveredIds) e riprende le attese salvate:
+      // se la scadenza è già passata, l'effetto timer conferma una volta sola.
+      const restoredClassroom = normalizeClassroomState(savedClassroom);
+      applyClassroom(
+        typeof window !== "undefined" &&
+          new URLSearchParams(window.location.search).get("classroom") === "1"
+          ? { ...restoredClassroom, connected: true }
+          : restoredClassroom,
+      );
       setWalletDelta(savedWallet);
       setAuction(savedAuction);
       setSettings(savedSettings);
+      // Riallinea lo storico: una voce ancora "in verifica" per una consegna
+      // già confermata (chiusura proprio durante l'accredito) diventa confermata.
+      setLedger(
+        savedLedger.map((entry) =>
+          entry.pending &&
+          entry.assignmentId !== undefined &&
+          restoredClassroom.deliveries[entry.assignmentId]?.status === "confirmed"
+            ? {
+                ...entry,
+                label: entry.label.replace("In verifica", "Confermato dal prof"),
+                pending: false,
+              }
+            : entry,
+        ),
+      );
+      // Primo avvio: onboarding. Web preview: ?onboarding=1 lo forza.
+      const forced =
+        typeof window !== "undefined" &&
+        new URLSearchParams(window.location.search).get("onboarding") === "1";
+      const skipped =
+        typeof window !== "undefined" &&
+        new URLSearchParams(window.location.search).get("onboarding") === "0";
+      setOnboardingOpen(!skipped && (forced || !onboardingDone));
       setHydrated(true);
     });
     return () => {
       alive = false;
     };
-  }, []);
+  }, [applyClassroom]);
 
   useEffect(() => {
     if (hydrated) void AsyncStorage.setItem(KEYS.tasks, JSON.stringify(tasks));
@@ -147,20 +199,88 @@ export default function HomeScreen() {
   useEffect(() => {
     if (hydrated) void AsyncStorage.setItem(KEYS.settings, JSON.stringify(settings));
   }, [settings, hydrated]);
+  useEffect(() => {
+    if (hydrated) void AsyncStorage.setItem(KEYS.ledger, JSON.stringify(ledger));
+  }, [ledger, hydrated]);
 
-  const points = useMemo(() => {
-    const deliveredPoints = CLASSROOM_ASSIGNMENTS.filter((a) =>
-      classroom.deliveredIds.includes(a.id),
-    ).reduce((sum, a) => sum + a.points, 0);
-    return (
+  // Conferma del prof (simulata in demo): accredita le consegne in verifica
+  // la cui attesa è scaduta. Idempotente grazie a confirmDueDeliveries +
+  // classroomRef aggiornato subito: nessun doppio accredito a riavvii multipli.
+  const confirmDue = useCallback(() => {
+    const now = Date.now();
+    const { state: next, confirmed } = confirmDueDeliveries(classroomRef.current, now);
+    if (confirmed.length === 0) return;
+    applyClassroom(next);
+    // Storico: la voce "in verifica" diventa "confermato" (una sola voce).
+    // Se la voce attesa è uscita dagli ultimi 30 movimenti, la ricreiamo.
+    setLedger((items) => {
+      const updated = items.map((entry) => {
+        const assignment = confirmed.find((a) => a.id === entry.assignmentId && entry.pending);
+        return assignment
+          ? { ...entry, label: `Confermato dal prof · ${assignment.subject}`, pending: false }
+          : entry;
+      });
+      const missing = confirmed.filter(
+        (a) => !updated.some((entry) => entry.assignmentId === a.id),
+      );
+      return [
+        ...missing.map((a) => ({
+          id: `classroom-${a.id}`,
+          label: `Confermato dal prof · ${a.subject}`,
+          delta: a.points,
+          at: now,
+          assignmentId: a.id,
+        })),
+        ...updated,
+      ].slice(0, 30);
+    });
+  }, [applyClassroom]);
+
+  // Timer sulla prossima scadenza salvata: copre consegna in app, rientro
+  // prima della scadenza (riprende il tempo rimasto) e rientro dopo
+  // (scadenza passata -> conferma immediata, una volta sola).
+  useEffect(() => {
+    if (!hydrated) return;
+    const pending = Object.values(classroom.deliveries).filter(
+      (d) => d.status === "pending",
+    );
+    if (pending.length === 0) return;
+    const nextAt = Math.min(...pending.map((d) => d.confirmAt));
+    const timer = setTimeout(confirmDue, Math.max(0, nextAt - Date.now()));
+    return () => clearTimeout(timer);
+  }, [hydrated, classroom, confirmDue]);
+
+  // Se l'app torna in primo piano dopo la scadenza, conferma subito.
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (state) => {
+      if (state === "active") confirmDue();
+    });
+    return () => sub.remove();
+  }, [confirmDue]);
+
+  const recordEntry = (label: string, delta: number) => {
+    if (delta === 0) return;
+    setLedger((items) =>
+      [{ id: `${Date.now()}-${Math.random()}`, label, delta, at: Date.now() }, ...items].slice(0, 30),
+    );
+  };
+
+  // Saldo spendibile: le consegne Classroom contano solo dopo la conferma
+  // del prof. Quelle in verifica stanno a parte in pendingPoints.
+  const points = useMemo(
+    () =>
       BASE_POINTS +
       tasks.filter((t) => t.done).length * POINTS_PER_TASK +
-      deliveredPoints +
-      walletDelta
-    );
-  }, [tasks, classroom.deliveredIds, walletDelta]);
+      confirmedClassroomPoints(classroom) +
+      walletDelta,
+    [tasks, classroom, walletDelta],
+  );
+  const pendingPoints = useMemo(() => pendingClassroomPoints(classroom), [classroom]);
 
-  const adjustPoints = (delta: number) => setWalletDelta((d) => d + delta);
+  const adjustPoints = (delta: number, label?: string) => {
+    setWalletDelta((d) => d + delta);
+    if (label) recordEntry(label, delta);
+  };
 
   const placeBid = (prizeId: number, amount: number) => {
     const bids = auctionRef.current[prizeId] ?? [];
@@ -169,7 +289,7 @@ export default function HomeScreen() {
     if (top && amount < top.amount + 10) return;
     if (amount > points + (myOld?.amount ?? 0)) return;
     // Riserva i punti: scala solo la differenza se stavi già vincendo.
-    adjustPoints(-(amount - (myOld?.amount ?? 0)));
+    adjustPoints(-(amount - (myOld?.amount ?? 0)), "Offerta asta riservata");
     setAuction((state) => ({
       ...state,
       [prizeId]: [
@@ -190,7 +310,7 @@ export default function HomeScreen() {
         const rival =
           CLASSMATES[Math.floor(Math.random() * CLASSMATES.length)];
         // Ti restituiamo i punti riservati: ora vince il compagno.
-        adjustPoints(currentTop.amount);
+        adjustPoints(currentTop.amount, "Rimborso asta: rilancio compagno");
         setAuction((state) => ({
           ...state,
           [prizeId]: [
@@ -275,7 +395,7 @@ export default function HomeScreen() {
               </GlassSurface>
               <View>
                 <Text style={[styles.brandName, { color: colors.text }]}>Campus</Text>
-                <Text style={[styles.brandSub, { color: colors.secondary }]}>Kyzen Project</Text>
+                <Text style={[styles.brandSub, { color: colors.secondary }]}>Kyzen Studios</Text>
               </View>
             </View>
             <PopOnChange trigger={points}>
@@ -291,23 +411,57 @@ export default function HomeScreen() {
               <OggiScreen
                 tasks={tasks}
                 points={points}
+                pendingPoints={pendingPoints}
                 classroomConnected={classroom.connected}
-                deliveredIds={classroom.deliveredIds}
+                deliveries={classroom.deliveries}
                 onConnectClassroom={() =>
-                  setClassroom((state) => ({ ...state, connected: true }))
+                  applyClassroom({ ...classroomRef.current, connected: true })
                 }
-                onDeliver={(id) =>
-                  setClassroom((state) =>
-                    state.deliveredIds.includes(id)
-                      ? state
-                      : { ...state, deliveredIds: [...state.deliveredIds, id] },
-                  )
-                }
-                onToggleTask={(id) =>
+                onDeliver={(id) => {
+                  // Consegna -> "in verifica": saldo invariato, punti in attesa.
+                  // La conferma del prof (simulata in demo) accredita dopo ~8s.
+                  const state = classroomRef.current;
+                  if (state.deliveries[id]) return;
+                  const assignment = CLASSROOM_ASSIGNMENTS.find((a) => a.id === id);
+                  if (!assignment) return;
+                  applyClassroom({
+                    ...state,
+                    deliveries: {
+                      ...state.deliveries,
+                      [id]: {
+                        status: "pending",
+                        confirmAt: Date.now() + CLASSROOM_CONFIRM_DELAY_MS,
+                      },
+                    },
+                  });
+                  setLedger((items) =>
+                    items.some((entry) => entry.assignmentId === id)
+                      ? items
+                      : [
+                          {
+                            id: `classroom-${id}`,
+                            label: `In verifica · ${assignment.subject}`,
+                            delta: assignment.points,
+                            at: Date.now(),
+                            pending: true,
+                            assignmentId: id,
+                          },
+                          ...items,
+                        ].slice(0, 30),
+                  );
+                }}
+                onToggleTask={(id) => {
+                  const task = tasks.find((t) => t.id === id);
                   setTasks((items) =>
                     items.map((t) => (t.id === id ? { ...t, done: !t.done } : t)),
-                  )
-                }
+                  );
+                  if (task) {
+                    recordEntry(
+                      task.done ? `Compito riaperto · ${task.subject}` : `Compito completato · ${task.subject}`,
+                      task.done ? -POINTS_PER_TASK : POINTS_PER_TASK,
+                    );
+                  }
+                }}
                 onAddTask={(description) =>
                   setTasks((items) => [
                     ...items,
@@ -328,7 +482,14 @@ export default function HomeScreen() {
               />
             )}
             {tab === "profilo" && (
-              <ProfiloScreen points={points} settings={settings} onChangeSettings={setSettings} />
+              <ProfiloScreen
+                points={points}
+                pendingPoints={pendingPoints}
+                settings={settings}
+                onChangeSettings={setSettings}
+                ledger={ledger}
+                onOpenOnboarding={() => setOnboardingOpen(true)}
+              />
             )}
           </Animated.View>
         </View>
@@ -407,6 +568,18 @@ export default function HomeScreen() {
           </GlassSurface>
         </GlassGroup>
       </Animated.View>
+
+      <Onboarding
+        visible={onboardingOpen}
+        classroomConnected={classroom.connected}
+        onConnectClassroom={() =>
+          applyClassroom({ ...classroomRef.current, connected: true })
+        }
+        onDone={() => {
+          setOnboardingOpen(false);
+          void AsyncStorage.setItem(KEYS.onboarding, JSON.stringify(true));
+        }}
+      />
     </SafeAreaView>
   );
 }
