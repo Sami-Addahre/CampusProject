@@ -16,6 +16,18 @@
 
 ---
 
+## 🎬 Demo
+
+<div align="center">
+
+<img src="docs/campus-promo.svg" width="720" alt="Video demo di Campus: la giornata scolastica ora per ora, compiti che diventano punti, ruota della fortuna e temi Ardesia e Vino" />
+
+<sub>La giornata scolastica, ora per ora — compiti, punti, ruota e temi. Versione verticale su [Instagram](https://www.instagram.com/reel/DhdJx0apEzp/).</sub>
+
+</div>
+
+---
+
 ## 📱 Anteprima demo
 
 <div align="center">
@@ -105,7 +117,7 @@ Con Apple ID gratuito la firma dura circa 7 giorni, poi va reinstallata.
 ```text
 .
 ├── README.md            ← questo file
-├── docs/screenshots/    ← anteprime demo
+├── docs/                ← video demo e anteprime
 ├── campus-mobile/       ← app Expo / React Native
 │   ├── src/app/         ← navigazione e tab bar in vetro
 │   ├── src/screens/     ← Oggi · Orario · Premi · Profilo
