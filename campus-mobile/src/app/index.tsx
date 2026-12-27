@@ -1,10 +1,8 @@
 import { Ionicons } from "@expo/vector-icons";
-import { GlassView } from "expo-glass-effect";
-import { useEffect, useState } from "react";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Platform,
   Pressable,
-  ScrollView,
   StatusBar,
   StyleSheet,
   Text,
@@ -13,441 +11,452 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
+import Animated, {
+  useAnimatedScrollHandler,
+  useAnimatedStyle,
+  useSharedValue,
+  withSequence,
+  withSpring,
+  withTiming,
+} from "react-native-reanimated";
+
+import { Backdrop } from "../components/Backdrop";
+import { PopOnChange, SPRING } from "../components/motion";
+import { GlassGroup, GlassSurface } from "../components/Glass";
+import {
+  AUCTION_CAPS,
+  AUCTION_SEED,
+  AuctionState,
+  BASE_POINTS,
+  CLASSMATES,
+  CLASSROOM_ASSIGNMENTS,
+  POINTS_PER_TASK,
+  SEED_TASKS,
+  Task,
+} from "../data/campus";
+import { OggiScreen } from "../screens/Oggi";
+import { OrarioScreen } from "../screens/Orario";
+import { ProfiloScreen, Settings } from "../screens/Profilo";
+import { PremiScreen } from "../screens/Premi";
 import { useTheme } from "../theme/ThemeContext";
 
-type Lesson = {
-  ordinal: string;
-  subject: string;
-  time: string;
-  start: string;
-  end: string;
-  teacher: string;
-  room: string;
-  status: "passed" | "current" | "future";
-  materia: "informatica" | "matematica" | "sistemi" | "inglese";
-};
+type TabKey = "oggi" | "orario" | "premi" | "profilo";
 
-type Task = {
-  id: number;
-  subject: string;
-  description: string;
-  due: "Domani" | "Venerdì";
-};
-
-const lessons: Lesson[] = [
-  { ordinal: "1ª", subject: "Informatica", time: "08:00", start: "08:00", end: "08:55", teacher: "Prof. Rossi", room: "Lab. 1", status: "passed", materia: "informatica" },
-  { ordinal: "2ª", subject: "Matematica", time: "09:00", start: "09:00", end: "10:10", teacher: "Prof. Verdi", room: "Aula 12", status: "passed", materia: "matematica" },
-  { ordinal: "3ª", subject: "Sistemi e Reti", time: "10:15", start: "10:15", end: "11:05", teacher: "Prof. Bianchi", room: "Lab. 2", status: "passed", materia: "sistemi" },
-  { ordinal: "4ª", subject: "Inglese", time: "11:15", start: "11:15", end: "12:05", teacher: "Prof.ssa Neri", room: "Aula 8", status: "current", materia: "inglese" },
+const TABS: { key: TabKey; label: string; icon: keyof typeof Ionicons.glyphMap; activeIcon: keyof typeof Ionicons.glyphMap }[] = [
+  { key: "oggi", label: "Oggi", icon: "today-outline", activeIcon: "today" },
+  { key: "orario", label: "Orario", icon: "time-outline", activeIcon: "time" },
+  { key: "premi", label: "Premi", icon: "gift-outline", activeIcon: "gift" },
+  { key: "profilo", label: "Profilo", icon: "person-outline", activeIcon: "person" },
 ];
 
-const tasks: Task[] = [
-  { id: 1, subject: "Matematica", description: "Esercizi 14–18, pag. 212", due: "Domani" },
-  { id: 2, subject: "Inglese", description: "Vocabolario Unit 5", due: "Venerdì" },
-];
+const KEYS = {
+  tasks: "campus-tasks-v1",
+  settings: "campus-settings-v1",
+  classroom: "campus-classroom-v2",
+  wallet: "campus-wallet-v2",
+  auction: "campus-auction-v2",
+};
 
-function toMinutes(time: string) {
-  const [hours, minutes] = time.split(":").map(Number);
-  return hours * 60 + minutes;
+type ClassroomState = { connected: boolean; deliveredIds: number[] };
+
+async function loadJSON<T>(key: string, fallback: T): Promise<T> {
+  try {
+    const raw = await AsyncStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 export default function HomeScreen() {
-  const { themeName, colors, setThemeName } = useTheme();
+  const { themeName, colors } = useTheme();
   const { width } = useWindowDimensions();
-  const isCompact = width < 480;
   const isWide = width >= 800;
-  const [doneTasks, setDoneTasks] = useState<number[]>([]);
-  const currentLesson = lessons[3];
-  const [lessonClock, setLessonClock] = useState({
-    elapsedTicks: 0,
-    remaining: 31,
+  const [tab, setTab] = useState<TabKey>(() => {
+    // Web preview deep link: ?tab=premi
+    if (typeof window !== "undefined") {
+      const wanted = new URLSearchParams(window.location.search).get("tab");
+      if (wanted === "orario" || wanted === "premi" || wanted === "profilo") return wanted;
+    }
+    return "oggi";
   });
+  const [tasks, setTasks] = useState<Task[]>(SEED_TASKS);
+  const [classroom, setClassroom] = useState<ClassroomState>({ connected: false, deliveredIds: [] });
+  // Saldo unico: base + consegne - spese ruota/asta + vincite.
+  // walletDelta accumula spese e vincite (ruota, riserve asta, rimborsi).
+  const [walletDelta, setWalletDelta] = useState(0);
+  const [auction, setAuction] = useState<AuctionState>(AUCTION_SEED);
+  const auctionRef = useRef(auction);
+  useEffect(() => {
+    auctionRef.current = auction;
+  }, [auction]);
+  const rivalTimers = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const [settings, setSettings] = useState<Settings>({
+    deadlineAlerts: true,
+    morningSummary: false,
+  });
+  const [hydrated, setHydrated] = useState(false);
+  const fade = useSharedValue(1);
+  const shiftX = useSharedValue(0);
+  const scrollY = useSharedValue(0);
+  const thumbX = useSharedValue(0);
+  const thumbStretch = useSharedValue(1);
+  const [barWidth, setBarWidth] = useState(0);
+  const scrollRef = useRef<Animated.ScrollView>(null);
 
   useEffect(() => {
-    const updateClock = () => {
-      const now = new Date();
-      const mins = now.getHours() * 60 + now.getMinutes();
-      const start = toMinutes(currentLesson.start);
-      const end = toMinutes(currentLesson.end);
-      const elapsed = Math.min(end - start, Math.max(0, mins - start));
-      setLessonClock({
-        elapsedTicks: Math.floor(elapsed / 5),
-        remaining: Math.max(0, end - mins),
-      });
+    let alive = true;
+    Promise.all([
+      loadJSON(KEYS.tasks, SEED_TASKS),
+      loadJSON<ClassroomState>(KEYS.classroom, { connected: false, deliveredIds: [] }),
+      loadJSON(KEYS.wallet, 0),
+      loadJSON<AuctionState>(KEYS.auction, AUCTION_SEED),
+      loadJSON(KEYS.settings, { deadlineAlerts: true, morningSummary: false }),
+    ]).then(([savedTasks, savedClassroom, savedWallet, savedAuction, savedSettings]) => {
+      if (!alive) return;
+      setTasks(savedTasks);
+      setClassroom(savedClassroom);
+      setWalletDelta(savedWallet);
+      setAuction(savedAuction);
+      setSettings(savedSettings);
+      setHydrated(true);
+    });
+    return () => {
+      alive = false;
     };
+  }, []);
 
-    updateClock();
-    const interval = setInterval(updateClock, 30_000);
-    return () => clearInterval(interval);
-  }, [currentLesson]);
+  useEffect(() => {
+    if (hydrated) void AsyncStorage.setItem(KEYS.tasks, JSON.stringify(tasks));
+  }, [tasks, hydrated]);
+  useEffect(() => {
+    if (hydrated) void AsyncStorage.setItem(KEYS.classroom, JSON.stringify(classroom));
+  }, [classroom, hydrated]);
+  useEffect(() => {
+    if (hydrated) void AsyncStorage.setItem(KEYS.wallet, JSON.stringify(walletDelta));
+  }, [walletDelta, hydrated]);
+  useEffect(() => {
+    if (hydrated) void AsyncStorage.setItem(KEYS.auction, JSON.stringify(auction));
+  }, [auction, hydrated]);
+  useEffect(
+    () => () => {
+      rivalTimers.current.forEach(clearTimeout);
+    },
+    [],
+  );
+  useEffect(() => {
+    if (hydrated) void AsyncStorage.setItem(KEYS.settings, JSON.stringify(settings));
+  }, [settings, hydrated]);
 
-  const gridLines = Array.from({ length: 31 }, (_, index) => index * 20);
-  const gridVerticalLines = Array.from({ length: 81 }, (_, index) => index * 20);
+  const points = useMemo(() => {
+    const deliveredPoints = CLASSROOM_ASSIGNMENTS.filter((a) =>
+      classroom.deliveredIds.includes(a.id),
+    ).reduce((sum, a) => sum + a.points, 0);
+    return (
+      BASE_POINTS +
+      tasks.filter((t) => t.done).length * POINTS_PER_TASK +
+      deliveredPoints +
+      walletDelta
+    );
+  }, [tasks, classroom.deliveredIds, walletDelta]);
+
+  const adjustPoints = (delta: number) => setWalletDelta((d) => d + delta);
+
+  const placeBid = (prizeId: number, amount: number) => {
+    const bids = auctionRef.current[prizeId] ?? [];
+    const myOld = bids.find((b) => b.mine);
+    const top = [...bids].sort((a, b) => b.amount - a.amount)[0];
+    if (top && amount < top.amount + 10) return;
+    if (amount > points + (myOld?.amount ?? 0)) return;
+    // Riserva i punti: scala solo la differenza se stavi già vincendo.
+    adjustPoints(-(amount - (myOld?.amount ?? 0)));
+    setAuction((state) => ({
+      ...state,
+      [prizeId]: [
+        ...(state[prizeId] ?? []).filter((b) => !b.mine),
+        { name: "Tu", amount, mine: true },
+      ],
+    }));
+    // Rilancio simulato di un compagno dopo qualche secondo (demo locale).
+    const timer = setTimeout(
+      () => {
+        const current = auctionRef.current[prizeId] ?? [];
+        const currentTop = [...current].sort((a, b) => b.amount - a.amount)[0];
+        if (!currentTop?.mine) return;
+        if (Math.random() > 0.65) return; // a volte nessuno rilancia
+        const raise = 10 * (1 + Math.floor(Math.random() * 3));
+        const rivalAmount = currentTop.amount + raise;
+        if (rivalAmount > (AUCTION_CAPS[prizeId] ?? Infinity)) return;
+        const rival =
+          CLASSMATES[Math.floor(Math.random() * CLASSMATES.length)];
+        // Ti restituiamo i punti riservati: ora vince il compagno.
+        adjustPoints(currentTop.amount);
+        setAuction((state) => ({
+          ...state,
+          [prizeId]: [
+            ...(state[prizeId] ?? []),
+            { name: rival, amount: rivalAmount },
+          ],
+        }));
+      },
+      2500 + Math.random() * 3000,
+    );
+    rivalTimers.current.push(timer);
+  };
+
+  const tabIndex = TABS.findIndex((t) => t.key === tab);
+  const thumbWidth = barWidth > 0 ? (barWidth - 12) / TABS.length : 0;
+
+  // The liquid thumb: slides by layout position (so GlassContainer can merge
+  // it with the bar on iOS 26) and stretches a little while it travels.
+  useEffect(() => {
+    if (!thumbWidth) return;
+    thumbStretch.value = withSequence(
+      withTiming(1.1, { duration: 130 }),
+      withSpring(1, SPRING.slide),
+    );
+    thumbX.value = withSpring(6 + tabIndex * thumbWidth, SPRING.slide);
+  }, [tabIndex, thumbWidth, thumbStretch, thumbX]);
+
+  const switchTab = (next: TabKey) => {
+    if (next === tab) return;
+    const direction = TABS.findIndex((t) => t.key === next) > tabIndex ? 1 : -1;
+    // iOS switches content immediately; the glass thumb does the travelling.
+    setTab(next);
+    scrollRef.current?.scrollTo({ y: 0, animated: false });
+    shiftX.value = 16 * direction;
+    shiftX.value = withSpring(0, SPRING.settle);
+    fade.value = 0.45;
+    fade.value = withTiming(1, { duration: 160 });
+  };
+
+  const onScroll = useAnimatedScrollHandler((event) => {
+    scrollY.value = event.contentOffset.y;
+  });
+
+  const contentStyle = useAnimatedStyle(() => ({
+    opacity: fade.value,
+    transform: [{ translateX: shiftX.value }],
+  }));
+
+  // iOS 26 behaviour: the floating bar tucks itself smaller while you scroll.
+  const tabBarStyle = useAnimatedStyle(() => {
+    const tucked = scrollY.value > 60;
+    return {
+      transform: [
+        { scale: withSpring(tucked ? 0.93 : 1, SPRING.settle) },
+        { translateY: withSpring(tucked ? 6 : 0, SPRING.settle) },
+      ],
+    };
+  });
+
+  const thumbStyle = useAnimatedStyle(() => ({
+    left: thumbX.value,
+    transform: [{ scaleX: thumbStretch.value }],
+  }));
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: colors.background }]}>
       <StatusBar barStyle={themeName === "scuro" ? "light-content" : "dark-content"} />
-      <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-        {gridVerticalLines.map((offset) => (
-          <View key={`h-${offset}`} style={[styles.gridHorizontal, { top: offset, backgroundColor: colors.grid }]} />
-        ))}
-        {gridLines.map((offset) => (
-          <View key={`v-${offset}`} style={[styles.gridVertical, { left: offset, backgroundColor: colors.grid }]} />
-        ))}
-      </View>
+      <Backdrop />
 
-      <ScrollView
+      <Animated.ScrollView
+        ref={scrollRef}
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
+        onScroll={onScroll}
+        scrollEventThrottle={16}
       >
-        <View
-          style={[
-            styles.responsiveContent,
-            isWide && { maxWidth: 960, alignSelf: "center", width: "100%" },
-          ]}
-        >
-        <View style={[styles.header, isCompact && styles.headerCompact]}>
-          <View style={styles.headerMain}>
-            <Text style={[styles.date, { color: colors.secondary }]}>Mercoledì 9 dicembre</Text>
-            <Text style={[styles.pageTitle, { color: colors.text }]}>Giornata scolastica</Text>
-          </View>
-          <View style={[styles.themeSwitcher, { borderColor: colors.border }]}>
-            <Pressable
-              onPress={() => setThemeName("scuro")}
-              style={[
-                styles.themeButton,
-                themeName === "scuro" && { backgroundColor: colors.text },
-              ]}
-            >
-              <Ionicons
-                name="moon"
-                size={15}
-                color={themeName === "scuro" ? colors.background : colors.secondary}
-              />
-              <Text style={[styles.themeLabel, { color: themeName === "scuro" ? colors.background : colors.secondary }]}>Scuro</Text>
-            </Pressable>
-            <Pressable
-              onPress={() => setThemeName("chiaro")}
-              style={[
-                styles.themeButton,
-                themeName === "chiaro" && { backgroundColor: colors.text },
-              ]}
-            >
-              <Ionicons
-                name="sunny"
-                size={15}
-                color={themeName === "chiaro" ? colors.background : colors.secondary}
-              />
-              <Text style={[styles.themeLabel, { color: themeName === "chiaro" ? colors.background : colors.secondary }]}>Chiaro</Text>
-            </Pressable>
-          </View>
-        </View>
-
-        <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }]}>
-          <Text style={[styles.currentMeta, { color: colors.secondary }]}>4ª ora · 11:15 – 12:05 · In corso</Text>
-          <View style={styles.subjectWrap}>
-            <View style={[styles.highlighter, { backgroundColor: colors.highlighter }]} />
-            <Text style={[styles.subjectTitle, { color: colors.text }]}>Inglese</Text>
-          </View>
-          <View style={styles.lessonMetaRow}>
-            <Ionicons name="person-outline" size={16} color={colors.secondary} />
-            <Text style={[styles.lessonMeta, { color: colors.secondary }]}>Prof.ssa Neri</Text>
-            <Text style={[styles.lessonMeta, { color: colors.secondary }]}>|</Text>
-            <Ionicons name="location-outline" size={16} color={colors.secondary} />
-            <Text style={[styles.lessonMeta, { color: colors.secondary }]}>Aula 8</Text>
-          </View>
-
-          <View style={styles.tickRow}>
-            {Array.from({ length: 10 }, (_, index) => (
-              <View
-                key={index}
-                style={[
-                  styles.tick,
-                  {
-                    backgroundColor: index < lessonClock.elapsedTicks ? colors.materia.inglese : colors.border,
-                  },
-                ]}
-              />
-            ))}
-          </View>
-          <View style={styles.bellRow}>
-            <Ionicons name="notifications-outline" size={15} color={colors.secondary} />
-            <Text style={[styles.bellText, { color: colors.secondary }]}>
-              Campanella tra {lessonClock.remaining} min
-            </Text>
-          </View>
-        </View>
-
-        <View style={[isWide && styles.wideGrid]}>
-          <View style={isWide ? styles.wideColumn : undefined}>
-        <Text style={[styles.sectionTitle, { color: colors.text }]}>Orario di oggi</Text>
-        <View style={[styles.card, styles.scheduleCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
-          {lessons.map((lesson) => {
-            const active = lesson.status === "current";
-            const passed = lesson.status === "passed";
-            const color = colors.materia[lesson.materia];
-            return (
-              <View
-                key={lesson.ordinal}
-                style={[
-                  styles.scheduleRow,
-                  active && { backgroundColor: colors.activeRow },
-                ]}
-              >
-                <View
-                  style={[
-                    styles.lessonCircle,
-                    passed && { backgroundColor: colors.green, borderColor: colors.green },
-                    active && { backgroundColor: color, borderColor: color, borderWidth: 3 },
-                    !passed && !active && { borderColor: colors.futureBorder, borderWidth: 1 },
-                  ]}
-                >
-                  {passed ? (
-                    <Ionicons name="checkmark" size={16} color={colors.card} />
-                  ) : (
-                    <Text style={[
-                      styles.lessonCircleText,
-                      { color: active ? colors.chipText : colors.secondary },
-                    ]}>
-                      {lesson.ordinal}
-                    </Text>
-                  )}
-                </View>
-                <View style={[styles.subjectBar, { backgroundColor: color }]} />
-                <Text
-                  style={[
-                    styles.scheduleSubject,
-                    {
-                      color: passed ? colors.secondary : colors.text,
-                      fontWeight: active ? "600" : "400",
-                    },
-                  ]}
-                >
-                  {lesson.subject}
-                </Text>
-                <Text style={[styles.scheduleTime, { color: colors.secondary }]}>{lesson.time}</Text>
+        <View style={[styles.content, isWide && styles.contentWide]}>
+          <View style={styles.topBar}>
+            <View style={styles.brand}>
+              <GlassSurface radius={14} interactive style={styles.logo}>
+                <Ionicons name="school" size={18} color={colors.text} />
+              </GlassSurface>
+              <View>
+                <Text style={[styles.brandName, { color: colors.text }]}>Campus</Text>
+                <Text style={[styles.brandSub, { color: colors.secondary }]}>Kyzen Project</Text>
               </View>
-            );
-          })}
-        </View>
-
-          </View>
-          <View style={isWide ? styles.wideColumn : undefined}>
-        <Text style={[styles.sectionTitle, { color: colors.text }]}>Da fare</Text>
-        <View style={[styles.card, styles.tasksCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
-          {tasks.map((task) => {
-            const done = doneTasks.includes(task.id);
-            return (
-              <View key={task.id} style={styles.taskRow}>
-                <Pressable
-                  onPress={() =>
-                    setDoneTasks((items) =>
-                      items.includes(task.id)
-                        ? items.filter((id) => id !== task.id)
-                        : [...items, task.id]
-                    )
-                  }
-                  style={[
-                    styles.taskCheckbox,
-                    {
-                      borderColor: done ? colors.green : colors.futureBorder,
-                      backgroundColor: done ? colors.green : "transparent",
-                    },
-                  ]}
-                >
-                  {done && <Ionicons name="checkmark" size={14} color={colors.card} />}
-                </Pressable>
-                <View style={styles.taskTextBlock}>
-                  <Text style={[styles.taskTitle, { color: colors.text }, done && styles.taskDone]}>
-                    {task.subject}
-                  </Text>
-                  <Text style={[styles.taskDescription, { color: colors.secondary }, done && styles.taskDone]}>
-                    {task.description}
-                  </Text>
-                </View>
-                <View style={[styles.dueChip, { backgroundColor: colors.chip }]}>
-                  <Text style={[styles.dueText, { color: colors.chipText }]}>{task.due}</Text>
-                </View>
-              </View>
-            );
-          })}
-        </View>
-
-          </View>
-        </View>
-
-        <View style={[styles.card, styles.statsCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
-          <View style={styles.statSide}>
-            <Text style={[styles.statLabel, { color: colors.secondary }]}>Media</Text>
-            <View style={styles.statValueRow}>
-              <Text style={[styles.statNumber, { color: colors.text }]}>7,8</Text>
-              <Text style={[styles.statDelta, { color: colors.green }]}>+0,1</Text>
             </View>
+            <PopOnChange trigger={points}>
+              <GlassSurface radius={999} variant="clear" interactive style={styles.pointsPill}>
+                <Ionicons name="star" size={13} color={colors.green} />
+                <Text style={[styles.pointsText, { color: colors.text }]}>{points} pt</Text>
+              </GlassSurface>
+            </PopOnChange>
           </View>
-          <View style={[styles.statsDivider, { backgroundColor: colors.border }]} />
-          <View style={styles.statSide}>
-            <Text style={[styles.statLabel, { color: colors.secondary }]}>Presenze</Text>
-            <Text style={[styles.statNumber, { color: colors.text }]}>94%</Text>
-          </View>
+
+          <Animated.View style={contentStyle}>
+            {tab === "oggi" && (
+              <OggiScreen
+                tasks={tasks}
+                points={points}
+                classroomConnected={classroom.connected}
+                deliveredIds={classroom.deliveredIds}
+                onConnectClassroom={() =>
+                  setClassroom((state) => ({ ...state, connected: true }))
+                }
+                onDeliver={(id) =>
+                  setClassroom((state) =>
+                    state.deliveredIds.includes(id)
+                      ? state
+                      : { ...state, deliveredIds: [...state.deliveredIds, id] },
+                  )
+                }
+                onToggleTask={(id) =>
+                  setTasks((items) =>
+                    items.map((t) => (t.id === id ? { ...t, done: !t.done } : t)),
+                  )
+                }
+                onAddTask={(description) =>
+                  setTasks((items) => [
+                    ...items,
+                    { id: Date.now(), subject: "Compito", description, due: "Domani", done: false },
+                  ])
+                }
+                onDeleteTask={(id) => setTasks((items) => items.filter((t) => t.id !== id))}
+                onOpenOrario={() => switchTab("orario")}
+              />
+            )}
+            {tab === "orario" && <OrarioScreen />}
+            {tab === "premi" && (
+              <PremiScreen
+                points={points}
+                auction={auction}
+                onAdjustPoints={adjustPoints}
+                onPlaceBid={placeBid}
+              />
+            )}
+            {tab === "profilo" && (
+              <ProfiloScreen points={points} settings={settings} onChangeSettings={setSettings} />
+            )}
+          </Animated.View>
         </View>
+      </Animated.ScrollView>
 
-        <Pressable
-          style={[styles.assembly, { backgroundColor: colors.assembly }]}
-          onPress={() => {}}
-        >
-          <View style={[styles.assemblyIcon, { borderColor: themeName === "scuro" ? colors.border : "rgba(255,255,255,0.14)" }]}>
-            <Ionicons name="megaphone-outline" size={18} color={colors.assemblyText} />
-          </View>
-          <Text style={[styles.assemblyText, { color: colors.assemblyText }]}>
-            Assemblea d’istituto · Venerdì, Aula magna
-          </Text>
-          <View style={[styles.newChip, { backgroundColor: colors.chip }]}>
-            <Text style={[styles.newText, { color: colors.chipText }]}>Nuovo</Text>
-          </View>
-        </Pressable>
-        </View>
-      </ScrollView>
-
-      <FloatingTabBar />
-    </SafeAreaView>
-  );
-}
-
-function FloatingTabBar() {
-  const { themeName, colors } = useTheme();
-  const { width } = useWindowDimensions();
-  const tabs = [
-    { label: "Oggi", icon: "today" as const },
-    { label: "Orario", icon: "time-outline" as const },
-    { label: "Voti", icon: "trophy-outline" as const },
-    { label: "Profilo", icon: "person-outline" as const },
-  ];
-
-  const TabShell = Platform.OS === "ios" ? GlassView : View;
-
-  return (
-    <TabShell
-      style={[
-        styles.tabBar,
-        width >= 800 && { width: 560, left: (width - 560) / 2, right: "auto" },
-        Platform.OS !== "ios" && {
-          backgroundColor: themeName === "scuro"
-            ? "rgba(26,24,22,0.82)"
-            : "rgba(255,253,248,0.82)",
-        },
-      ]}
-      {...(Platform.OS === "ios"
-        ? {
-            glassEffectStyle: "regular",
-            tintColor: "transparent",
-            colorScheme: themeName === "scuro" ? "dark" : "light",
-          }
-        : {})}
-    >
-      {tabs.map((tab, index) => {
-        const active = index === 0;
-        return (
-          <Pressable
-            key={tab.label}
-            style={[
-              styles.tab,
-              active && [
-                styles.activeTab,
-                {
-                  backgroundColor: themeName === "scuro"
-                    ? "rgba(255,255,255,0.12)"
-                    : "rgba(31,42,68,0.10)",
-                  borderColor: colors.border,
-                },
-              ],
-            ]}
+      {/* Floating Liquid Glass tab bar: the thumb slides and merges inside
+          the container on iOS 26, and the bar tucks smaller on scroll. */}
+      <Animated.View
+        pointerEvents="box-none"
+        style={[
+          styles.tabWrap,
+          isWide && { width: 560, left: (width - 560) / 2, right: "auto" },
+          tabBarStyle,
+        ]}
+      >
+        <GlassGroup spacing={14}>
+          <GlassSurface
+            radius={32}
+            interactive
+            strong
+            tint={colors.tabGlass}
+            wash={colors.tabGradient}
+            borderColor={colors.tabBorder}
+            style={styles.tabBar}
           >
-            <Ionicons
-              name={tab.icon}
-              size={18}
-              color={active ? colors.text : colors.secondary}
-            />
-            <Text style={[styles.tabLabel, { color: active ? colors.text : colors.secondary }]}>
-              {tab.label}
-            </Text>
-          </Pressable>
-        );
-      })}
-    </TabShell>
+            <View
+              style={styles.tabRow}
+              onLayout={(e) => setBarWidth(e.nativeEvent.layout.width)}
+            >
+              {thumbWidth > 0 && (
+                <Animated.View
+                  pointerEvents="none"
+                  style={[styles.thumb, { width: thumbWidth }, thumbStyle]}
+                >
+                  <GlassSurface
+                    radius={26}
+                    variant="clear"
+                    interactive
+                    tint={colors.tabThumb}
+                    borderColor={colors.tabBorder}
+                    style={styles.thumbGlass}
+                  />
+                </Animated.View>
+              )}
+              {TABS.map((item) => {
+                const active = item.key === tab;
+                return (
+                  <Pressable
+                    key={item.key}
+                    onPress={() => switchTab(item.key)}
+                    accessibilityRole="tab"
+                    accessibilityLabel={item.label}
+                    accessibilityState={{ selected: active }}
+                    style={({ pressed }) => [styles.tabPress, pressed && styles.tabPressed]}
+                  >
+                    <View style={styles.tabInner}>
+                      <Ionicons
+                        name={active ? item.activeIcon : item.icon}
+                        size={20}
+                        color={active ? colors.tabText : colors.tabMuted}
+                      />
+                      <Text
+                        style={[
+                          styles.tabLabel,
+                          active && styles.tabLabelActive,
+                          { color: active ? colors.tabText : colors.tabMuted },
+                        ]}
+                      >
+                        {item.label}
+                      </Text>
+                    </View>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </GlassSurface>
+        </GlassGroup>
+      </Animated.View>
+    </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
   safe: { flex: 1 },
-  scrollContent: { width: "100%", paddingHorizontal: 16, paddingTop: 8, paddingBottom: 92 },
-  responsiveContent: { width: "100%" },
-  gridHorizontal: { position: "absolute", left: 0, right: 0, height: 1 },
-  gridVertical: { position: "absolute", top: 0, bottom: 0, width: 1 },
-  header: { minHeight: 72, flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", marginBottom: 8 },
-  headerCompact: { flexDirection: "column", gap: 12, marginBottom: 16 },
-  headerMain: { flex: 1, paddingRight: 8 },
-  wideGrid: { flexDirection: "row", alignItems: "flex-start", gap: 20 },
-  wideColumn: { flex: 1, minWidth: 0 },
-  date: { fontFamily: "Inter_400Regular", fontSize: 13, lineHeight: 18, marginBottom: 4 },
-  pageTitle: { fontFamily: "Fraunces_700Bold", fontSize: 28, lineHeight: 34 },
-  themeSwitcher: { height: 36, flexDirection: "row", alignItems: "center", borderRadius: 18, borderWidth: 1, padding: 3 },
-  themeButton: { height: 28, borderRadius: 14, flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 8 },
-  themeLabel: { fontFamily: "Inter_500Medium", fontSize: 11 },
-  card: { borderWidth: 1, borderRadius: 20, padding: 20, marginBottom: 20 },
-  currentMeta: { fontFamily: "Inter_400Regular", fontSize: 13, lineHeight: 18, marginBottom: 8 },
-  subjectWrap: { alignSelf: "flex-start", justifyContent: "center", marginBottom: 12 },
-  highlighter: { position: "absolute", left: -2, right: -4, height: 12, bottom: 2, borderRadius: 2 },
-  subjectTitle: { fontFamily: "Fraunces_700Bold", fontSize: 34, lineHeight: 40 },
-  lessonMetaRow: { flexDirection: "row", alignItems: "center", gap: 6 },
-  lessonMeta: { fontFamily: "Inter_400Regular", fontSize: 14, lineHeight: 20 },
-  tickRow: { flexDirection: "row", gap: 4, marginTop: 20 },
-  tick: { height: 8, flex: 1, borderRadius: 2 },
-  bellRow: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 8 },
-  bellText: { fontFamily: "Inter_400Regular", fontSize: 13, lineHeight: 18 },
-  sectionTitle: { fontFamily: "Fraunces_600SemiBold", fontSize: 17, lineHeight: 24, marginBottom: 8 },
-  scheduleCard: { padding: 8, marginBottom: 20 },
-  scheduleRow: { height: 44, flexDirection: "row", alignItems: "center", borderRadius: 10, paddingHorizontal: 8 },
-  lessonCircle: { width: 26, height: 26, borderRadius: 13, alignItems: "center", justifyContent: "center" },
-  lessonCircleText: { fontFamily: "Inter_600SemiBold", fontSize: 11 },
-  subjectBar: { width: 4, height: 24, borderRadius: 2, marginHorizontal: 8 },
-  scheduleSubject: { flex: 1, fontFamily: "Inter_500Medium", fontSize: 14, lineHeight: 20 },
-  scheduleTime: { width: 48, textAlign: "right", fontFamily: "Inter_400Regular", fontSize: 13, fontVariant: ["tabular-nums"] },
-  tasksCard: { paddingVertical: 4, paddingHorizontal: 8, marginBottom: 20 },
-  taskRow: { height: 52, flexDirection: "row", alignItems: "center" },
-  taskCheckbox: { width: 22, height: 22, borderRadius: 11, borderWidth: 1, alignItems: "center", justifyContent: "center", marginRight: 12 },
-  taskTextBlock: { flex: 1, paddingRight: 8 },
-  taskTitle: { fontFamily: "Inter_600SemiBold", fontSize: 14, lineHeight: 18 },
-  taskDescription: { fontFamily: "Inter_400Regular", fontSize: 13, lineHeight: 18 },
-  taskDone: { textDecorationLine: "line-through", opacity: 0.65 },
-  dueChip: { height: 28, borderRadius: 14, justifyContent: "center", paddingHorizontal: 10 },
-  dueText: { fontFamily: "Inter_500Medium", fontSize: 12, lineHeight: 16 },
-  statsCard: { height: 84, flexDirection: "row", alignItems: "center", paddingVertical: 12, marginBottom: 20 },
-  statSide: { flex: 1, alignItems: "center" },
-  statLabel: { fontFamily: "Inter_400Regular", fontSize: 12, lineHeight: 16 },
-  statValueRow: { flexDirection: "row", alignItems: "baseline", gap: 8 },
-  statNumber: { fontFamily: "Fraunces_700Bold", fontSize: 24, lineHeight: 32, fontVariant: ["tabular-nums"] },
-  statDelta: { fontFamily: "Inter_600SemiBold", fontSize: 13, lineHeight: 18 },
-  statsDivider: { width: 1, height: 52 },
-  assembly: { height: 64, borderRadius: 20, flexDirection: "row", alignItems: "center", paddingHorizontal: 12, marginBottom: 8 },
-  assemblyIcon: { width: 36, height: 36, borderRadius: 18, borderWidth: 1, alignItems: "center", justifyContent: "center" },
-  assemblyText: { flex: 1, fontFamily: "Inter_500Medium", fontSize: 13, lineHeight: 18, marginHorizontal: 10 },
-  newChip: { height: 28, borderRadius: 14, justifyContent: "center", paddingHorizontal: 10 },
-  newText: { fontFamily: "Inter_600SemiBold", fontSize: 12, lineHeight: 16 },
-  tabBar: {
-    position: "absolute",
-    left: 16,
-    right: 16,
-    bottom: 14,
-    height: 64,
-    borderRadius: 32,
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.12)",
+  scrollContent: { width: "100%", paddingHorizontal: 20, paddingTop: 16, paddingBottom: 120 },
+  content: { width: "100%" },
+  contentWide: { maxWidth: 960, alignSelf: "center" },
+  topBar: {
     flexDirection: "row",
     alignItems: "center",
-    paddingHorizontal: 8,
-    overflow: "hidden",
+    justifyContent: "space-between",
+    marginBottom: 32,
   },
-  tab: { flex: 1, height: 48, borderRadius: 24, alignItems: "center", justifyContent: "center", gap: 2 },
-  activeTab: { borderWidth: 1 },
-  tabLabel: { fontFamily: "Inter_500Medium", fontSize: 11, lineHeight: 14 },
+  brand: { flexDirection: "row", alignItems: "center", gap: 12 },
+  logo: { width: 40, height: 40, alignItems: "center", justifyContent: "center" },
+  brandName: { fontFamily: "Fraunces_700Bold", fontSize: 18, lineHeight: 20, letterSpacing: -0.2 },
+  brandSub: { fontFamily: "Inter_400Regular", fontSize: 11, lineHeight: 14, marginTop: 2 },
+  pointsPill: {
+    minHeight: 40,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 7,
+    paddingHorizontal: 14,
+  },
+  pointsText: { fontFamily: "Inter_600SemiBold", fontSize: 13, lineHeight: 16, fontVariant: ["tabular-nums"] },
+  tabWrap: { position: "absolute", left: 20, right: 20, bottom: 16 },
+  tabBar: { padding: 6 },
+  tabRow: { flexDirection: "row", alignItems: "center" },
+  thumb: {
+    position: "absolute",
+    borderRadius: 26,
+    overflow: "hidden",
+    top: 0,
+    bottom: 0,
+    left: 6,
+  },
+  thumbGlass: { flex: 1, shadowOpacity: 0, elevation: 0 },
+  tabPress: { flex: 1 },
+  tabPressed: { opacity: 0.72 },
+  tabInner: {
+    minHeight: 52,
+    borderRadius: 26,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 4,
+    paddingVertical: 8,
+  },
+  tabLabel: { fontFamily: "Inter_500Medium", fontSize: 11, lineHeight: 14, letterSpacing: 0.1 },
+  tabLabelActive: { fontFamily: "Inter_600SemiBold" },
 });
