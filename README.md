@@ -4,7 +4,7 @@
 
 **L'app scolastica in Liquid Glass: consegni i compiti, guadagni punti, giri la ruota e partecipi all'asta del weekend.**
 
-<sub>Progetto scolastico sviluppato sotto **Kyzen Studios** da Sami Addahre e Zakaria Hassouni.</sub>
+<sub>Progetto scolastico di Sami Addahre e Zakaria Hassouni, sviluppato interamente da **Kyzen Studios**.</sub>
 
 ![Expo SDK 58](https://img.shields.io/badge/Expo-SDK%2058-000020?style=flat-square&logo=expo&logoColor=white)
 ![React Native](https://img.shields.io/badge/React%20Native-0.88-61DAFB?style=flat-square&logo=react&logoColor=black)
@@ -126,4 +126,4 @@ Questa è una **demo funzionante**, non ancora l'app collegata alla scuola:
 
 ## 👥 Crediti
 
-**Kyzen Studios** — Campus è un progetto scolastico sviluppato sotto Kyzen Studios da **Sami Addahre** e **Zakaria Hassouni**.
+Campus è il progetto scolastico di **Sami Addahre** e **Zakaria Hassouni**; design e sviluppo interamente a cura di **Kyzen Studios**.
